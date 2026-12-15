@@ -1,0 +1,10 @@
+{
+  "bot_token": "REPLACE_WITH_BOTFATHER_TOKEN",
+  "admin_user_ids": [123456789],
+  "allowed_user_ids": [123456789],
+  "allowed_group_ids": [],
+  "allowed_channel_ids": [],
+  "inline_storage_chat_id": null,
+  "download_concurrency": 3,
+  "download_queue_limit": 15
+}

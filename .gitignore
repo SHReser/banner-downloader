@@ -1,0 +1,34 @@
+# Secrets and runtime configuration
+/config.json
+/.env
+/.env.*
+!.env.example
+
+# User data and persistent runtime databases
+/access_requests.json
+/chat_applications.json
+/identity_cache.json
+/usage_history-*.sqlite3*
+*.sqlite3
+*.sqlite3-*
+
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS/editor and logs
+.DS_Store
+*.log
+.idea/
+.vscode/
+
+# Test and build artifacts
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
