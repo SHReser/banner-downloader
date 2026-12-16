@@ -1,5 +1,7 @@
 # Banner Downloader Bot
 
+**English** | [Simplified Chinese](README.zh-CN.md)
+
 Telegram Bot downloads Banner mission descriptions and images from Bannergress-compatible links, packages them into ZIP files, and delivers them in Telegram. The bot supports private chats, authorized groups/channels, and an optional Inline workflow.
 
 ## Requirements
@@ -47,7 +49,9 @@ See [`config.example.json`](config.example.json). Never commit the real `config.
 
 The bot stores user request history and Telegram document `file_id` references in a per-bot SQLite file named `usage_history-<bot_id>.sqlite3` beside `bot.py`. ZIP contents are **not** retained on the server. Complete successful ZIP bundles can be resent from Telegram's file cache for up to seven days (up to 512 Banner entries); incomplete downloads are not cached. When the cache is unavailable or Telegram explicitly rejects a cached file ID, the bot falls back to downloading and uploading again.
 
-In a private chat, use `/history` or **我的下载记录** on the start panel. Select **再次获取** or **重试** beside a row to receive the file in the current private chat. History and cache are specific to this bot. Usage history currently has no automatic retention limit; delete the database only while the bot is stopped and only if you intend to erase both history and cached references.
+In a private chat, send `/history` or open your download history from the start panel. Use the button next to an entry to get the ZIP again or retry the download. The bot sends the file to the current private chat.
+
+Each bot has its own history and cache. History entries do not expire automatically. Delete the database only while the bot is stopped and only if you intend to erase both the history and the cached file references.
 
 ## Checks
 
@@ -62,4 +66,4 @@ python -m compileall -q .
 
 - `config.json`, access/application state, identity cache, SQLite databases and Python bytecode are excluded by `.gitignore`.
 - The SQLite database is created with owner-only permissions. Restrict access to the bot account and include the database in private backups if history retention is required.
-- The project uses the MIT License. Replace `[COPYRIGHT HOLDER]` in `LICENSE` with the actual copyright holder before committing or publishing.
+- This project uses the [MIT License](LICENSE).
