@@ -83,7 +83,14 @@ HEALTH_PATH = Path(os.environ.get("BANNER_BOT_HEALTH_PATH", str(STATE_DIR / "hea
 
 
 def _write_health_marker() -> None:
-    payload = {"pid": os.getpid(), "poll": time.time(), "version": BOT_VERSION}
+    try:
+        with open("/proc/self/stat", "r", encoding="ascii") as source:
+            fields = source.read(4096).rsplit(")", 1)[1].split()
+            start_ticks = int(fields[19])
+    except (OSError, ValueError, IndexError):
+        logger.warning("Health marker process identity unavailable")
+        return
+    payload = {"pid": os.getpid(), "start_ticks": start_ticks, "poll": time.time(), "version": BOT_VERSION}
     try:
         HEALTH_PATH.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".health-", dir=HEALTH_PATH.parent)
