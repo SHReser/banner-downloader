@@ -20,7 +20,7 @@ services:
         target: /data
         read_only: false
       - type: bind
-        source: ./runtime/telegram_bot_token
+        source: ./secret/telegram_bot_token
         target: /run/secrets/telegram_bot_token
         read_only: true
     tmpfs:
