@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import shutil
+import stat
 import tempfile
 import time
 from functools import partial
@@ -64,6 +65,7 @@ from identity_directory import IdentityDirectory
 import message_ui as ui
 import message_cards as cards
 import document_delivery
+import bundle_message
 import rich_delivery
 import inline_protocol
 import runtime_support
@@ -75,32 +77,112 @@ from usage_history import HISTORY_PAGE_SIZE, UsageHistory, db_call
 
 BOT_VERSION = "0.5.0"
 
-CONFIG_PATH = Path(__file__).parent / "config.json"
+STATE_DIR = Path(os.environ.get("BANNER_BOT_STATE_DIR", str(Path(__file__).parent)))
+CONFIG_PATH = Path(os.environ.get("BANNER_BOT_CONFIG", str(STATE_DIR / "config.json")))
+HEALTH_PATH = Path(os.environ.get("BANNER_BOT_HEALTH_PATH", str(STATE_DIR / "health.json")))
+
+
+def _write_health_marker() -> None:
+    payload = {"pid": os.getpid(), "poll": time.time(), "version": BOT_VERSION}
+    try:
+        HEALTH_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".health-", dir=HEALTH_PATH.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, HEALTH_PATH)
+        finally:
+            if os.path.exists(name):
+                try:
+                    os.unlink(name)
+                except OSError:
+                    pass
+    except OSError:
+        logger.warning("Health marker update failed")
+TOKEN_FILE_ENV = "TELEGRAM_BOT_TOKEN_FILE"
+TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
+
+
+def _id_list(cfg: dict, key: str) -> list[int]:
+    value = cfg.get(key, [])
+    if (not isinstance(value, list)
+            or any(type(item) is not int for item in value)):
+        raise RuntimeError(f"Invalid {key} configuration")
+    return value
 
 def load_config() -> dict:
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Unable to load bot configuration: {type(exc).__name__}") from None
+    if not isinstance(cfg, dict):
+        raise RuntimeError("Bot configuration must be a JSON object")
+    for key in ("allowed_user_ids", "allowed_channel_ids", "allowed_group_ids", "admin_user_ids"):
+        _id_list(cfg, key)
+    return cfg
+
+
+def _read_bot_token(cfg: dict) -> str:
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if token:
+        return token
+    token_path = Path(os.environ.get(TOKEN_FILE_ENV, "/run/secrets/telegram_bot_token"))
+    try:
+        info = token_path.stat()
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read {TOKEN_FILE_ENV}: {type(exc).__name__}") from None
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"{TOKEN_FILE_ENV} must be a regular file")
+        if info.st_mode & 0o077:
+            raise RuntimeError(f"{TOKEN_FILE_ENV} must not be group/world readable")
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"Unable to read {TOKEN_FILE_ENV}: {type(exc).__name__}") from None
+        if token:
+            return token
+    if cfg.get("bot_token"):
+        raise RuntimeError("bot_token must be moved to TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE")
+    raise RuntimeError("Missing Telegram bot token secret")
 
 def save_config(cfg: dict) -> None:
-    existing = CONFIG_PATH.stat()
     fd, name = tempfile.mkstemp(prefix=".config-", dir=CONFIG_PATH.parent)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            payload = dict(cfg)
+            payload.pop("bot_token", None)
+            json.dump(payload, f, indent=2, ensure_ascii=False, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
-            os.fchmod(f.fileno(), existing.st_mode & 0o777)
         os.replace(name, CONFIG_PATH)
+        directory_fd = os.open(CONFIG_PATH.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if os.path.exists(name):
-            os.unlink(name)
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("Unable to remove temporary configuration file")
 
 cfg = load_config()
-BOT_TOKEN = cfg["bot_token"]
-ALLOWED_USER_IDS = set(cfg.get("allowed_user_ids", []))
-ALLOWED_CHANNEL_IDS = set(cfg.get("allowed_channel_ids", []))
-ALLOWED_GROUP_IDS = set(cfg.get("allowed_group_ids", []))
-ADMIN_USER_IDS = set(cfg.get("admin_user_ids", []))
+BOT_TOKEN = _read_bot_token(cfg)
+ALLOWED_USER_IDS = set(_id_list(cfg, "allowed_user_ids"))
+ALLOWED_CHANNEL_IDS = set(_id_list(cfg, "allowed_channel_ids"))
+ALLOWED_GROUP_IDS = set(_id_list(cfg, "allowed_group_ids"))
+ADMIN_USER_IDS = set(_id_list(cfg, "admin_user_ids"))
 
 # Inline 选择后发到对话里的标记前缀
 DOWNLOAD_PREFIX = "#banner_download"
@@ -141,6 +223,7 @@ class HealthExtBot(ExtBot):
 
     async def get_updates(self, *args, **kwargs):
         updates = await super().get_updates(*args, **kwargs)
+        _write_health_marker()
         if not self._health_poll_marker_emitted:
             logger.info("BANNER_POLL_OK")
             self._health_poll_marker_emitted = True
@@ -248,10 +331,10 @@ async def navigation_reply(update, context, content):
 async def safe_edit(message, text: str) -> bool:
     try:
         if isinstance(message, cards.CardMessage) or isinstance(getattr(message, 'inline_id', None), str):
-            await message.edit_text(text)
+            await asyncio.wait_for(message.edit_text(text), 5)
         else:
-            await message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True,
-                                    reply_markup=cards.keyboard(text))
+            await asyncio.wait_for(message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True,
+                                                     reply_markup=cards.keyboard(text)), 5)
         return True
     except Exception:
         return False
@@ -269,12 +352,12 @@ async def edit_job_status(job, content=None, *, refresh=False):
         try:
             message = job.status_message
             if refresh:
-                result = await message.refresh()
+                result = await asyncio.wait_for(message.refresh(), 5)
             elif isinstance(message, cards.CardMessage) or isinstance(getattr(message, 'inline_id', None), str):
-                result = await message.edit_text(content)
+                result = await asyncio.wait_for(message.edit_text(content), 5)
             else:
-                result = await message.edit_text(content, parse_mode="HTML", disable_web_page_preview=True,
-                                                 reply_markup=cards.keyboard(content))
+                result = await asyncio.wait_for(message.edit_text(content, parse_mode="HTML", disable_web_page_preview=True,
+                                                                  reply_markup=cards.keyboard(content)), 5)
             if result is False:
                 raise cards.ProgressRenderUnconfirmed("Progress operation was not confirmed")
             return True
@@ -290,11 +373,11 @@ async def edit_job_status(job, content=None, *, refresh=False):
             if isinstance(exc, cards.ProgressRenderRejected) and job.chat_id is not None:
                 job.progress_failure_notified = True
                 try:
-                    await cards.progress_failure(
+                    await asyncio.wait_for(cards.progress_failure(
                         message.get_bot(), job.chat_id, exc.reason,
                         reply_to_message_id=job.reply_to_message_id,
                         message_thread_id=job.message_thread_id,
-                        started=getattr(job, "progress_started", False))
+                        started=getattr(job, "progress_started", False)), 5)
                 except asyncio.CancelledError:
                     raise
                 except Exception as notice_exc:
@@ -321,6 +404,9 @@ def cancel_card(job):
 # 进度条
 # ---------------------------------------------------------------------------
 
+def render_progress(percent: float, status: str, eta: str = "") -> str:
+    """生成 Telegram HTML 进度摘要。percent: 0-100。"""
+    return ui.progress(percent, status, eta)
 
 def format_eta(seconds: float) -> str:
     if seconds < 0 or seconds == float("inf"):
@@ -454,13 +540,23 @@ async def process_download(bot, job: DownloadJob, *, history: UsageHistory | Non
         task, push_task = push_task, None
         if task is not None:
             cancelled = False
-            while not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 5)
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
+            except asyncio.TimeoutError:
+                logger.warning("Progress task did not stop before deadline")
+                task.cancel()
+            except Exception:
+                pass
+            if not task.done():
                 try:
-                    await asyncio.shield(task)
+                    await asyncio.wait_for(asyncio.shield(task), 1)
                 except asyncio.CancelledError:
                     cancelled = True
-                except Exception:
-                    break
+                except (asyncio.TimeoutError, Exception):
+                    pass
             # Consume the task once; later cleanup calls must not await it again.
             if not task.cancelled():
                 task.result()
@@ -604,15 +700,25 @@ async def process_download(bot, job: DownloadJob, *, history: UsageHistory | Non
             job.cancel_event.set()
         await stop_progress()
         # shield keeps cancellation of this coroutine from abandoning the thread.
-        if download_future is not None:
-            while not download_future.done():
-                try:
-                    await asyncio.shield(download_future)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            if download_future.done() and not download_future.cancelled():
+        late_work_dir = None
+        if download_future is not None and not download_future.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(download_future), 5)
+            except asyncio.CancelledError:
+                job.delivery_unconfirmed = True
+                late_work_dir = work_dir
+            except asyncio.TimeoutError:
+                job.delivery_unconfirmed = True
+                late_work_dir = work_dir
+                logger.warning("Download worker did not stop before shutdown deadline")
+            except Exception:
+                pass
+            if late_work_dir is not None:
+                work_dir = None
+                download_future.add_done_callback(
+                    lambda _: asyncio.create_task(asyncio.to_thread(
+                        shutil.rmtree, late_work_dir, ignore_errors=True)))
+        if download_future is not None and download_future.done() and not download_future.cancelled():
                 # Consume cancellation/error results without masking the original outcome.
                 try:
                     download_future.result()
@@ -624,23 +730,13 @@ async def process_download(bot, job: DownloadJob, *, history: UsageHistory | Non
 
 def grant_requested_user(user_id: int) -> None:
     # Publish the permission in memory only after the atomic disk write succeeds.
-    updated = dict(cfg)
-    updated["allowed_user_ids"] = sorted(ALLOWED_USER_IDS | {user_id})
-    save_config(updated)
-    cfg.clear()
-    cfg.update(updated)
-    ALLOWED_USER_IDS.add(user_id)
+    _persist_lists(allowed_user_ids=ALLOWED_USER_IDS | {user_id})
 
 
 def grant_requested_chat(kind: str, chat_id: int) -> None:
     target = ALLOWED_GROUP_IDS if kind == 'group' else ALLOWED_CHANNEL_IDS
-    updated = dict(cfg)
     key = 'allowed_group_ids' if kind == 'group' else 'allowed_channel_ids'
-    updated[key] = sorted(target | {chat_id})
-    save_config(updated)
-    cfg.clear()
-    cfg.update(updated)
-    target.add(chat_id)
+    _persist_lists(**{key: target | {chat_id}})
 
 
 async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -854,7 +950,7 @@ async def dispatch_card_action(update, context, data):
             ui.COMMAND_LABELS[name], "请发送对应的 Telegram 数字 ID。此操作将在五分钟后过期。",
             actions=[ui.command("dismiss", "返回")], prefer_rich=True))
         return
-    if name in {"start", "help", "admin", "list", "mychats", "applygroup", "applychannel"}:
+    if name not in modify_names:
         pending.pop(key, None)
     handlers = {"start": start, "help": help_command, "version": bot_version, "admin": admin,
                 "list": list_lists, "cancel": cancel_download, "mychats": chat_application_command,
@@ -920,35 +1016,49 @@ async def widget_update(update, context):
         if isinstance(query_id, str):
             await cards.answer_widget(context.bot, query_id, "此操作无效，请重新打开卡片。", ok=False)
         return
-    if not (data.startswith("card:") or data.startswith("access:")):
+    if not (data.startswith("card:") or data.startswith("access:") or data.startswith("chatapp:")):
         await cards.answer_widget(context.bot, query_id, "未知操作。", ok=False)
         return
     # Acknowledge before disk/network work, within Telegram's 15-second budget.
     await cards.answer_widget(context.bot, query_id, "已收到操作，正在处理。")
-    user = User.de_json(actor, context.bot)
-    directory = context.application.bot_data.get("identity_directory")
-    if directory is not None and user.id in ALLOWED_USER_IDS | ADMIN_USER_IDS:
-        directory.remember_user(user)
-        directory.save()
-    source = cards.CardMessage(context.bot, chat["id"], raw["message_id"], ui.notice("操作"), is_widget=True)
-    async def answered(**kwargs):
-        return None
-    query = SimpleNamespace(data=data, from_user=user, message=source, answer=answered)
-    adapted = SimpleNamespace(effective_user=user, effective_chat=Chat.de_json(chat, context.bot),
-                              effective_message=source, callback_query=query)
-    if data.startswith("access:"):
-        await approval_callback(adapted, context)
-    elif data.startswith('chatapp:'):
-        await chat_application_callback(adapted, context)
-    else:
-        await dispatch_card_action(adapted, context, data)
+    try:
+        user = User.de_json(actor, context.bot)
+        directory = context.application.bot_data.get("identity_directory")
+        if directory is not None and user.id in ALLOWED_USER_IDS | ADMIN_USER_IDS:
+            directory.remember_user(user)
+            directory.save()
+        source = cards.CardMessage(context.bot, chat["id"], raw["message_id"], ui.notice("操作"), is_widget=True)
+        async def answered(**kwargs):
+            return None
+        query = SimpleNamespace(data=data, from_user=user, message=source, answer=answered)
+        adapted = SimpleNamespace(effective_user=user, effective_chat=Chat.de_json(chat, context.bot),
+                                  effective_message=source, callback_query=query)
+        if data.startswith("access:"):
+            await approval_callback(adapted, context)
+        elif data.startswith('chatapp:'):
+            await chat_application_callback(adapted, context)
+        else:
+            await dispatch_card_action(adapted, context, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Widget action failed")
+        try:
+            await context.bot.send_message(chat_id=chat["id"], text="操作未完成，请重新打开卡片后重试。")
+        except Exception:
+            logger.warning("Unable to report widget failure")
 
 
 async def recover_access_requests(application) -> None:
     while True:
         await asyncio.sleep(60)
-        await application.bot_data["access_requests"].recover(application.bot)
-        await application.bot_data['chat_applications'].recover(application.bot)
+        for name in ("access_requests", "chat_applications"):
+            try:
+                await application.bot_data[name].recover(application.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("%s recovery pass failed", name)
 
 
 async def initialize_command_menu(application) -> None:
@@ -1005,8 +1115,11 @@ async def initialize_jobs(application) -> None:
         ALLOWED_GROUP_IDS, ALLOWED_CHANNEL_IDS, grant_requested_chat)
     application.bot_data['review_desk'] = ReviewDesk(application.bot_data['access_requests'])
     manager.start()
-    await application.bot_data["access_requests"].recover(application.bot)
-    await application.bot_data['chat_applications'].recover(application.bot)
+    for name in ("access_requests", "chat_applications"):
+        try:
+            await application.bot_data[name].recover(application.bot)
+        except Exception:
+            logger.warning("%s initial recovery failed", name)
     application.bot_data["access_recovery_task"] = asyncio.create_task(
         recover_access_requests(application)
     )
@@ -1022,10 +1135,9 @@ async def shutdown_jobs(application) -> None:
         return
     for job in list(manager.jobs.values()):
         if job.state == "queued":
-            await edit_job_status(job, ui.task_notice(
-                "任务已取消", "服务正在停止，请重新发送链接。",
-                display_banner_name(job.banner_id), job.banner_id))
-    await manager.shutdown()
+            job.cancel_event.set()
+            job.state = "cancelling"
+    await manager.shutdown(timeout=30)
 
 
 async def cancel_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1218,12 +1330,25 @@ async def enqueue_inline(job, context):
 # 管理员命令
 # ---------------------------------------------------------------------------
 
-def _persist_lists() -> None:
-    cfg["allowed_user_ids"] = sorted(ALLOWED_USER_IDS)
-    cfg["allowed_channel_ids"] = sorted(ALLOWED_CHANNEL_IDS)
-    cfg["allowed_group_ids"] = sorted(ALLOWED_GROUP_IDS)
-    cfg["admin_user_ids"] = sorted(ADMIN_USER_IDS)
-    save_config(cfg)
+def _persist_lists(*, allowed_user_ids=None, allowed_channel_ids=None,
+                   allowed_group_ids=None, admin_user_ids=None) -> None:
+    candidates = {
+        "allowed_user_ids": set(ALLOWED_USER_IDS if allowed_user_ids is None else allowed_user_ids),
+        "allowed_channel_ids": set(ALLOWED_CHANNEL_IDS if allowed_channel_ids is None else allowed_channel_ids),
+        "allowed_group_ids": set(ALLOWED_GROUP_IDS if allowed_group_ids is None else allowed_group_ids),
+        "admin_user_ids": set(ADMIN_USER_IDS if admin_user_ids is None else admin_user_ids),
+    }
+    updated = dict(cfg)
+    updated.update({key: sorted(values) for key, values in candidates.items()})
+    save_config(updated)
+    cfg.clear()
+    cfg.update(updated)
+    for target, values in ((ALLOWED_USER_IDS, candidates["allowed_user_ids"]),
+                           (ALLOWED_CHANNEL_IDS, candidates["allowed_channel_ids"]),
+                           (ALLOWED_GROUP_IDS, candidates["allowed_group_ids"]),
+                           (ADMIN_USER_IDS, candidates["admin_user_ids"])):
+        target.clear()
+        target.update(values)
 
 def _allowlist_groups():
     return [
@@ -1297,13 +1422,21 @@ async def _modify(update: Update, context: ContextTypes.DEFAULT_TYPE, target: se
     except ValueError:
         await reply_html(update.effective_message, ui.notice("ID 格式错误", "ID 必须是数字。"))
         return
+    if label == "deladmin" and val in ADMIN_USER_IDS and len(ADMIN_USER_IDS) <= 1:
+        await reply_html(update.effective_message, ui.notice("无法移除", "至少需要保留一名管理员。"))
+        return
+    key = {"adduser": "allowed_user_ids", "deluser": "allowed_user_ids",
+           "addgroup": "allowed_group_ids", "delgroup": "allowed_group_ids",
+           "addchannel": "allowed_channel_ids", "delchannel": "allowed_channel_ids",
+           "addadmin": "admin_user_ids", "deladmin": "admin_user_ids"}[label]
+    candidate = set(target)
     if add:
-        target.add(val)
+        candidate.add(val)
         action = "已添加"
     else:
-        target.discard(val)
+        candidate.discard(val)
         action = "已移除"
-    _persist_lists()
+    _persist_lists(**{key: candidate})
     category = {"adduser": "用户", "deluser": "用户", "addgroup": "群组",
                 "delgroup": "群组", "addchannel": "频道", "delchannel": "频道",
                 "deladmin": "管理员"}.get(label, label)
@@ -1339,11 +1472,13 @@ async def addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except ValueError:
         await reply_html(update.effective_message, ui.notice("ID 格式错误", "ID 必须是数字。"))
         return
+
     was_user = val in ALLOWED_USER_IDS
-    if was_user:
-        ALLOWED_USER_IDS.discard(val)
-    ADMIN_USER_IDS.add(val)
-    _persist_lists()
+    allowed_users = set(ALLOWED_USER_IDS)
+    allowed_users.discard(val)
+    _persist_lists(allowed_user_ids=allowed_users,
+                   admin_user_ids=ADMIN_USER_IDS | {val})
+
     if was_user:
         await reply_html(update.effective_message, ui.card(
             "名单已更新", f"管理员：<code>{val}</code>\n状态：已从用户名单移入"))

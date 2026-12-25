@@ -4,6 +4,8 @@ from collections import OrderedDict
 import copy
 import json
 import logging
+import math
+import re
 import secrets
 import time
 from pathlib import Path
@@ -51,15 +53,23 @@ class ChatApplications:
                 or self._state['version'] != 1 or not isinstance(self._state.get('rows'), dict)):
             raise ValueError('Invalid chat application state')
         for token, row in self._state['rows'].items():
-            if (not isinstance(token, str) or len(token) != 20 or not isinstance(row, dict)
+            if (not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{20}', token) or not isinstance(row, dict)
                     or row.get('kind') not in LABEL or type(row.get('cid')) is not int
                     or row['cid'] >= 0 or not isinstance(row.get('title'), str)
                     or row.get('status') not in ('pending', 'approving', 'approved', 'declined')
-                    or not isinstance(row.get('users'), list)
+                    or not isinstance(row.get('users'), list) or not row['users']
                     or any(type(uid) is not int or uid <= 0 for uid in row['users'])
                     or not isinstance(row.get('refs'), dict)
+                    or any(not isinstance(admin, str) or not admin.isdecimal() or int(admin) <= 0
+                           or type(message_id) is not int or message_id <= 0
+                           for admin, message_id in row['refs'].items())
                     or not isinstance(row.get('notified'), list)
-                    or not isinstance(row.get('cleared'), list)):
+                    or any(type(uid) is not int or uid <= 0 for uid in row['notified'])
+                    or not isinstance(row.get('cleared'), list)
+                    or any(not isinstance(admin, str) or not admin.isdecimal() or int(admin) <= 0 for admin in row['cleared'])
+                    or len(set(row['cleared'])) != len(row['cleared'])
+                    or ('created' in row and (type(row['created']) not in (int, float) or not math.isfinite(row['created']) or row['created'] < 0))
+                    or ('decided' in row and (type(row['decided']) not in (int, float) or not math.isfinite(row['decided']) or row['decided'] < 0))):
                 raise ValueError('Invalid chat application row')
 
     def save(self, token, **changes):
@@ -104,6 +114,7 @@ class ChatApplications:
         shared = update.effective_message.chat_shared
         session = self.sessions.get(uid)
         if not session or session['expires'] <= time.monotonic() or shared.request_id != session['rid'] or 'cid' in session:
+            self.sessions.pop(uid, None)
             await context.bot.send_message(uid, '选择已失效，请重新打开申请入口。')
             return
         await context.bot.send_message(uid, '正在核实你的管理员身份和机器人权限…', reply_markup=ReplyKeyboardRemove())
@@ -118,8 +129,16 @@ class ChatApplications:
 
     async def submit(self, uid, rid, bot, message_id):
         s = self.sessions.get(uid)
-        if (not s or str(s['rid']) != rid or s['expires'] <= time.monotonic()
-                or s.get('confirmation_message_id') != message_id or 'cid' not in s):
+        if not s:
+            return '这次选择已过期，请重新选择。'
+        if s.get('expires', 0) <= time.monotonic():
+            self.sessions.pop(uid, None)
+            return '这次选择已过期，请重新选择。'
+        # A stale callback must not destroy the user's still-valid session.
+        if str(s.get('rid')) != rid or s.get('confirmation_message_id') != message_id:
+            return '这次确认已失效（会话未过期），请点按最新的确认按钮。'
+        if 'cid' not in s:
+            self.sessions.pop(uid, None)
             return '这次选择已过期，请重新选择。'
         kind, cid = s['kind'], s['cid']
         if cid in self.allowed[kind]:
@@ -198,7 +217,9 @@ class ChatApplications:
             row = self.save(token, notified=row['notified'] + [uid])
 
     async def callback(self, update, context):
-        uid, q = private_user(update), update.callback_query
+        uid, q = private_user(update), getattr(update, 'callback_query', None)
+        if q is None or not isinstance(getattr(q, 'data', None), str):
+            return
         if not uid:
             await q.answer()
             return
@@ -218,7 +239,9 @@ class ChatApplications:
         async with self.lock:
             try:
                 if action == 'submit':
-                    result = await self.submit(uid, key, context.bot, q.message.message_id if q.message else None)
+                    if q.message is None or getattr(q.message.chat, 'id', None) != uid:
+                        return
+                    result = await self.submit(uid, key, context.bot, q.message.message_id)
                 else:
                     row = self._state['rows'].get(key)
                     if (action not in ('approve', 'decline') or uid not in self.admins
@@ -232,6 +255,9 @@ class ChatApplications:
                 result = str(exc)
             except TelegramError:
                 result = '暂时无法完成核验或通知，请稍后查看申请状态。'
+            except Exception:
+                log.warning('Chat application callback deferred')
+                result = '暂时无法完成操作，请稍后查看申请状态。'
             await context.bot.send_message(uid, result)
 
     async def verify_any(self, bot, row):
@@ -262,9 +288,12 @@ class ChatApplications:
             if not tokens:
                 return
             offset = self.offset % len(tokens)
-            for token in (tokens[offset:] + tokens[:offset])[:5]:
+            batch = (tokens[offset:] + tokens[:offset])[:5]
+            for token in batch:
                 try:
                     await self.deliver(bot, token, limit=4)
-                except (TelegramError, VerificationError):
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     log.warning('Chat application recovery deferred')
-            self.offset = (offset + 5) % len(tokens)
+            self.offset = (offset + len(batch)) % len(tokens)

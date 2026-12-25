@@ -44,6 +44,15 @@ class HistoryViewTests(unittest.TestCase):
         self.assertIn("还没有下载记录", str(card))
         self.assertTrue(any(a.get("command") == "start" for a in card.actions))
 
+    def test_allowlist_page_rejects_unsafe_identity_urls(self):
+        card = ui.allowlist_page(
+            "用户", [{"id": 1, "label": "<b>恶意</b>",
+                       "url": "javascript:alert(1)"}], 0, kind="users")
+        self.assertNotIn("javascript:", str(card))
+        self.assertNotIn("<a href=", str(card))
+        self.assertIn("&lt;b&gt;恶意&lt;/b&gt;", str(card))
+        self.assertFalse(any(action.get("url") for action in card.actions))
+
 
 if __name__ == "__main__":
     unittest.main()

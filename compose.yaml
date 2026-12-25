@@ -1,0 +1,39 @@
+services:
+  banner-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: banner-bot:0.5.0
+    container_name: banner-bot
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    read_only: true
+    user: "1000:1000"
+    environment:
+      BANNER_BOT_STATE_DIR: /data
+      BANNER_BOT_HEALTH_PATH: /data/health.json
+      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+    volumes:
+      - type: bind
+        source: ./runtime
+        target: /data
+        read_only: false
+      - type: bind
+        source: ./runtime/telegram_bot_token
+        target: /run/secrets/telegram_bot_token
+        read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "/app/healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s

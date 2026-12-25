@@ -198,14 +198,16 @@ class AccessRequests:
             return await cards.send(bot, chat_id, text, chat_type="private",
                                     reply_markup=reply_markup)
         except Exception:
-            _LOG.warning("Access request message delivery failed", exc_info=True)
+            # Do not include Telegram exception payloads: transports can echo
+            # request URLs or authorization material.
+            _LOG.warning("Access request message delivery failed")
             return None
 
     async def _answer(self, query, text):
         try:
             await query.answer(text=text, show_alert=True)
         except Exception:
-            _LOG.warning("Access request callback answer failed", exc_info=True)
+            _LOG.warning("Access request callback answer failed")
 
     def _finish_approval(self, token):
         row = self._state["requests"][token]
@@ -257,7 +259,7 @@ class AccessRequests:
                                          is_widget=message.is_widget, is_rich=bool(getattr(message, "is_rich", False)),
                                           reply_markup=None)
                     except Exception:
-                        _LOG.warning("Cannot remove unrecorded access buttons", exc_info=True)
+                        _LOG.warning("Cannot remove unrecorded access buttons")
                     raise
         else:
             for admin, ref in list(row["admins"].items()):
@@ -271,10 +273,10 @@ class AccessRequests:
                 except BadRequest as exc:
                     if not any(s in str(exc).lower() for s in
                                ("message is not modified", "message to edit not found")):
-                        _LOG.warning("Cannot update completed access message", exc_info=True)
+                        _LOG.warning("Cannot update completed access message")
                         continue
                 except Exception:
-                    _LOG.warning("Cannot update completed access message", exc_info=True)
+                    _LOG.warning("Cannot update completed access message")
                     continue
                 state = copy.deepcopy(self._state)
                 state["requests"][token]["admins"][admin]["buttons_removed"] = True
@@ -299,7 +301,7 @@ class AccessRequests:
                     try:
                         await self._deliver(context.bot, token, _Budget())
                     except Exception:
-                        _LOG.exception("Cannot recover authorized user's application")
+                        _LOG.warning("Cannot recover authorized user's application")
                     return True
                 return False
             try:
@@ -316,7 +318,7 @@ class AccessRequests:
                     self._change(token, user_notified=False)
                 await self._deliver(context.bot, token, _Budget())
             except Exception:
-                _LOG.exception("Cannot process access application")
+                _LOG.warning("Cannot process access application")
                 await self._send(context.bot, chat_id=uid,
                                  text=notice("申请处理未完成", "暂时无法完成申请处理。",
                                              hint="请稍后发送 /start 重试。"))
@@ -354,7 +356,7 @@ class AccessRequests:
                     self._change(token, status="declined", user_notified=False, actor=actor, decided=time.time())
                 await self._deliver(context.bot, token, _Budget())
             except Exception:
-                _LOG.exception("Access approval or persistence failed")
+                _LOG.warning("Access approval or persistence failed")
                 status = self._state["requests"][token]["status"]
                 if status == "approved":
                     text = "已批准，部分通知或消息更新待重试。"
@@ -392,6 +394,6 @@ class AccessRequests:
                 try:
                     await self._deliver(bot, token, budget)
                 except Exception:
-                    _LOG.exception("Access request recovery failed")
+                    _LOG.warning("Access request recovery failed")
             self._recover_offset = (offset + scanned) % len(tokens)
             return budget.used

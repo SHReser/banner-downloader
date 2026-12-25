@@ -1,5 +1,4 @@
 {
-  "bot_token": "REPLACE_WITH_BOTFATHER_TOKEN",
   "admin_user_ids": [123456789],
   "allowed_user_ids": [123456789],
   "allowed_group_ids": [],

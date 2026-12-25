@@ -6,6 +6,7 @@ When none succeeds, no new archive is published.
 """
 
 import json
+import ipaddress
 import math
 import re
 import socket
@@ -20,6 +21,9 @@ from typing import Callable, Optional
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
 
 
 class DownloadError(Exception):
@@ -50,6 +54,89 @@ _RETRY_STATUSES = frozenset((429, 500, 502, 503, 504))
 _ATTEMPTS = 3
 _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 _MAX_REDIRECTS = 10
+
+
+def _validated_url(value: str) -> tuple[str, list[tuple]]:
+    """Validate a download URL and pin its DNS answers for the request.
+
+    Only HTTPS on the standard port is accepted.  Every DNS answer must be a
+    globally routable address; the request's resolver is temporarily pinned to
+    those exact answers, while the original hostname remains in the URL for
+    HTTP Host and TLS SNI/certificate validation.
+    """
+    try:
+        if not isinstance(value, str) or any(ord(c) < 0x21 or ord(c) == 0x7f for c in value):
+            raise ValueError
+        parsed = urlparse(value)
+        if (parsed.scheme.lower() != "https" or not parsed.netloc or
+                parsed.username is not None or parsed.password is not None or parsed.fragment):
+            raise ValueError
+        hostname = parsed.hostname
+        if not hostname or parsed.port not in (None, 443):
+            raise ValueError
+        hostname = hostname.rstrip(".").encode("idna").decode("ascii").lower()
+        if hostname == "localhost" or hostname.endswith(".localhost") or hostname == "localhost.localdomain":
+            raise ValueError
+        try:
+            literal = ipaddress.ip_address(hostname)
+        except ValueError:
+            answers = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+        else:
+            family = socket.AF_INET6 if literal.version == 6 else socket.AF_INET
+            sockaddr = (str(literal), 443, 0, 0) if literal.version == 6 else (str(literal), 443)
+            answers = [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        if not answers:
+            raise ValueError
+        for answer in answers:
+            ip = ipaddress.ip_address(answer[4][0])
+            if ip.version == 6 and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                raise ValueError
+    except (ValueError, OSError, UnicodeError, TypeError, IndexError):
+        raise DownloadError("图片地址无效") from None
+    return value, answers
+
+
+@contextmanager
+def _pinned_dns(url: str):
+    value, answers = _validated_url(url)
+    parsed = urlparse(value)
+    host = parsed.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    addresses = tuple(dict.fromkeys(answer[4][0] for answer in answers))
+    yield host, addresses
+
+
+def _pinned_adapter(host: str, addresses: tuple[str, ...]) -> HTTPAdapter:
+    """Build a one-host pool whose TCP sockets use only validated IPs.
+
+    The urllib3 connection still carries the original DNS hostname, so its
+    HTTPS wrapping retains normal SNI and certificate-name verification.
+    """
+    class PinnedConnection(HTTPSConnection):
+        def _new_conn(self):
+            last_error = None
+            for address in addresses:
+                try:
+                    return socket.create_connection((address, self.port), self.timeout,
+                                                    source_address=self.source_address)
+                except OSError as exc:
+                    last_error = exc
+            raise last_error or OSError("no validated address")
+
+    class PinnedPool(HTTPSConnectionPool):
+        ConnectionCls = PinnedConnection
+
+    class PinnedAdapter(HTTPAdapter):
+        def get_connection(self, url, proxies=None):
+            return PinnedPool(host, port=443, assert_hostname=host)
+
+        # requests 2.32+ routes sends through this hook.  Keep the same pinned
+        # pool there instead of falling back to PoolManager DNS resolution.
+        def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+            return PinnedPool(host, port=443, assert_hostname=host)
+
+    return PinnedAdapter(max_retries=0)
 
 
 def clean_title(value: str) -> str:
@@ -150,11 +237,23 @@ class _Transfer:
             resolver = self.session.resolve_redirects
             self.session.resolve_redirects = lambda *args, **kwargs: iter(())
             try:
-                response = self.session.get(
-                    url, stream=True, allow_redirects=False,
-                    headers={"Accept-Encoding": "identity"},
-                    timeout=(min(10.0, remaining), min(5.0, remaining)),
-                )
+                with _pinned_dns(url) as (host, addresses):
+                    previous_adapter = None
+                    adapter = None
+                    if all(hasattr(self.session, name) for name in ("mount", "get_adapter")):
+                        previous_adapter = self.session.get_adapter(url)
+                        adapter = _pinned_adapter(host, addresses)
+                        self.session.mount("https://", adapter)
+                    try:
+                        response = self.session.get(
+                            url, stream=True, allow_redirects=False,
+                            headers={"Accept-Encoding": "identity"},
+                            timeout=(min(10.0, remaining), min(5.0, remaining)),
+                        )
+                    finally:
+                        if adapter is not None:
+                            self.session.mount("https://", previous_adapter)
+                            adapter.close()
             finally:
                 self.session.resolve_redirects = resolver
             try:
@@ -165,9 +264,7 @@ class _Transfer:
                 if hop == _MAX_REDIRECTS:
                     raise DownloadError("远程服务重定向次数过多")
                 url = requests.utils.requote_uri(urljoin(url, location))
-                parsed = urlparse(url)
-                if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-                    raise DownloadError(message)
+                _validated_url(url)
             except BaseException:
                 response.close()
                 raise
@@ -349,6 +446,7 @@ def download_banner(
         root.mkdir(parents=True, exist_ok=True)
         transfer.check()
         session = requests.Session()
+        session.trust_env = False
         transfer.session = session
         api_url = "https://api.bannergress.com/bnrs/" + quote(banner_id, safe="")
         notify(log_callback, "正在获取 Banner 数据")
@@ -428,9 +526,7 @@ def download_banner(
                     try:
                         if not isinstance(picture, str):
                             raise DownloadError("图片地址无效")
-                        parsed_picture = urlparse(picture)
-                        if parsed_picture.scheme.lower() not in ("http", "https") or not parsed_picture.netloc:
-                            raise DownloadError("图片地址无效")
+                        _validated_url(picture)
                         image = transfer.fetch(
                             picture, _IMAGE_LIMIT, save_image, "下载图片失败",
                             on_chunk=count_image_chunk,

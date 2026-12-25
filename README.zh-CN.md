@@ -9,7 +9,7 @@
 - Python 3.12（代码要求 Python 3.11 或更高版本）
 - Telegram 机器人 Token
 - 运行机器人的主机能访问 Bannergress
-- `python-telegram-bot` 22.8 和 `requests`（详见 `requirements.txt`）
+- `python-telegram-bot` 22.8 和 `requests` 2.32.3（详见 `requirements.txt`）
 
 ## 安装
 
@@ -22,7 +22,7 @@ cp config.example.json config.json
 chmod 600 config.json
 ```
 
-编辑 `config.json`，将示例 Token 和 Telegram ID 替换为实际值。请至少配置一个管理员 ID，以便管理访问权限。机器人启动时会读取该文件。管理员修改白名单时，机器人会以原子方式保存更改。
+编辑 `config.json` 中的 Telegram ID 和运行限制。Token 不写入 JSON；将它放入仅运行用户可读的 `runtime/telegram_bot_token`（权限 `0600`），或设置 `TELEGRAM_BOT_TOKEN`。机器人启动时会读取 secret 文件。管理员修改白名单时，机器人会以原子方式保存更改。
 
 首次运行时，可在前台启动机器人，检查它能否正常运行。
 
@@ -30,13 +30,13 @@ chmod 600 config.json
 .venv/bin/python bot.py
 ```
 
-生产环境部署时，请使用 systemd 等进程管理器运行。请勿将 `config.json`、SQLite 数据库、日志和备份放入公开的源代码仓库。
+生产环境使用唯一的 Docker 容器 `banner-bot`：先准备 `runtime/` 数据目录和 secret，再运行 `docker compose up -d --build`。Compose 使用非 root 用户、只读镜像根目录、`/data` 持久挂载和轮询心跳健康检查；不要同时运行 systemd 版本。请勿将 `config.json`、SQLite 数据库、日志、secret 和备份放入源代码仓库。
 
 ## 配置项
 
 | 配置项 | 用途 |
 | --- | --- |
-| `bot_token` | 从 BotFather 获取的机器人 Token。 |
+| `TELEGRAM_BOT_TOKEN_FILE` | 仅运行用户可读的 token 文件路径，默认 `/run/secrets/telegram_bot_token`。 |
 | `admin_user_ids` | 机器人管理员的 Telegram 用户 ID。 |
 | `allowed_user_ids` | 可以在私聊和已授权群组中下载文件的用户 ID。 |
 | `allowed_group_ids` | 已授权的群组或超级群组 ID。 |
@@ -55,15 +55,15 @@ chmod 600 config.json
 
 在私聊中发送 `/history`，或在主面板点击“我的下载记录”。点击相应记录旁的“再次获取”或“重试”，机器人就会把文件发送到当前私聊。
 
-每个机器人的历史记录和缓存相互独立。历史记录不会自动过期。删除数据库会同时清除历史记录和缓存中的文件引用。确认要清除这两类数据后，请先停止机器人，再删除数据库。
+每个机器人的历史记录和缓存相互独立。历史记录不会自动过期。删除数据库会同时清除历史记录和缓存中的文件引用。确认要清除这两类数据后，请先停止容器，再删除数据库。
 
 ## 检查
 
 发布前，请在安装机器人时使用的 Python 环境中运行以下检查。
 
 ```sh
-python -m unittest discover -s tests -v
-python -m compileall -q .
+TELEGRAM_BOT_TOKEN=fake python3 -m unittest discover -s tests -v
+python3 -B -c "from pathlib import Path; [compile(p.read_text(), str(p), 'exec') for p in Path('.').glob('*.py')]"
 ```
 
 ## 安全与发布说明

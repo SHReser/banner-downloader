@@ -5,6 +5,7 @@ import asyncio
 from contextlib import closing, contextmanager
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -21,13 +22,24 @@ _FILE_TOKEN = re.compile(r'[A-Za-z0-9_=-]{1,1024}')
 
 
 async def db_call(operation, *args, **kwargs):
-    """Run SQLite off the event loop. A DB fault must never replay a delivery."""
+    """Run a history operation off-loop without letting it kill job processing."""
     try:
         return await asyncio.to_thread(operation, *args, **kwargs)
-    except (sqlite3.Error, OSError, ValueError, OverflowError) as exc:
+    # Keep cancellation visible to the caller (CancelledError is not an Exception),
+    # but contain unexpected adapter/row/conversion failures just like SQLite errors.
+    except Exception as exc:
         logging.getLogger(__name__).warning('History operation %s failed: %s',
-                                            operation.__name__, type(exc).__name__)
+                                            getattr(operation, '__name__', type(operation).__name__),
+                                            type(exc).__name__)
         return None
+
+
+def _timestamp(value: float | None) -> float:
+    """Normalize clock inputs and reject NaN/infinity before they reach SQLite."""
+    stamp = time.time() if value is None else float(value)
+    if not math.isfinite(stamp):
+        raise ValueError('Invalid timestamp')
+    return stamp
 
 
 class UsageHistory:
@@ -115,7 +127,7 @@ class UsageHistory:
 
     def record_request(self, *, user_id: int, chat_id: int | None, banner_id: str,
                        title: str, source: str = "link", now: float | None = None) -> int:
-        created = time.time() if now is None else float(now)
+        created = _timestamp(now)
         with self._connect() as conn:
             cursor = conn.execute(
                 "INSERT INTO usage_history(user_id,chat_id,banner_id,title,source,status,requested_at) "
@@ -132,7 +144,7 @@ class UsageHistory:
             return
         if status not in {'completed', 'failed', 'cancelled', 'unconfirmed'}:
             raise ValueError("Invalid history status")
-        finished = time.time() if now is None else float(now)
+        finished = _timestamp(now)
         with self._connect() as conn:
             conn.execute(
                 "UPDATE usage_history SET status=?,finished_at=?,image_count=?,missing_images=?,"
@@ -164,16 +176,21 @@ class UsageHistory:
         return checked
 
     def get_cache(self, banner_id: str, *, now: float | None = None) -> dict[str, Any] | None:
-        current = time.time() if now is None else float(now)
+        current = _timestamp(now)
         with self._connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute("SELECT * FROM file_cache WHERE banner_id=?", (str(banner_id),)).fetchone()
             if row is None:
                 return None
-            if row["expires_at"] <= current:
-                conn.execute("DELETE FROM file_cache WHERE banner_id=?", (str(banner_id),))
-                return None
             try:
+                created_at, expires_at = row['created_at'], row['expires_at']
+                if (type(created_at) not in (int, float) or not math.isfinite(created_at)
+                        or type(expires_at) not in (int, float) or not math.isfinite(expires_at)
+                        or expires_at <= created_at):
+                    raise ValueError("Invalid cache timestamps")
+                if expires_at <= current:
+                    conn.execute("DELETE FROM file_cache WHERE banner_id=?", (str(banner_id),))
+                    return None
                 parts = self._validated_parts(json.loads(row["parts_json"]))
                 image_count, missing_images = row['image_count'], row['missing_images']
                 if (parts is None or type(image_count) is not int or image_count <= 0
@@ -187,8 +204,8 @@ class UsageHistory:
                          (current, str(banner_id)))
             return {"banner_id": str(banner_id), "title": row["title"],
                     "image_count": image_count, "missing_images": missing_images,
-                    "parts": parts, "created_at": row["created_at"],
-                    "expires_at": row["expires_at"]}
+                    "parts": parts, "created_at": created_at,
+                    "expires_at": expires_at}
 
     def save_cache(self, *, banner_id: str, title: str, image_count: int,
                    missing_images: int, parts: Any, now: float | None = None) -> None:
@@ -197,7 +214,9 @@ class UsageHistory:
                 or type(image_count) is not int or image_count <= 0
                 or type(missing_images) is not int or missing_images != 0 or checked is None):
             raise ValueError("Invalid Telegram file cache entry")
-        current = time.time() if now is None else float(now)
+        current = _timestamp(now)
+        if not math.isfinite(current + CACHE_TTL_SECONDS):
+            raise ValueError('Invalid cache expiry')
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO file_cache(banner_id,title,image_count,missing_images,parts_json,"
@@ -219,12 +238,14 @@ class UsageHistory:
 
     def delete_cache(self, banner_id: str, *, created_at: float) -> None:
         # A second job may have replaced this entry while the first awaited Telegram.
+        created_at = _timestamp(created_at)
         with self._connect() as conn:
             conn.execute('DELETE FROM file_cache WHERE banner_id=? AND created_at=?', (banner_id, created_at))
 
     def list_user(self, user_id: int, *, offset: int = 0, limit: int = HISTORY_PAGE_SIZE,
                   anchor: int = 0) -> tuple[list[dict[str, Any]], bool]:
-        if offset < 0 or limit < 1 or limit > 50:
+        if (type(offset) is not int or type(limit) is not int or type(anchor) is not int
+                or offset < 0 or limit < 1 or limit > 50 or anchor < 0):
             raise ValueError("Invalid history page")
         # Keep page boundaries stable when a tap adds a new request at the top.
         with self._connect() as conn:

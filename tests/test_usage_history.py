@@ -1,9 +1,12 @@
 """Release regression tests for SQLite history and Telegram file_id cache."""
 import sqlite3
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import usage_history
 from usage_history import CACHE_TTL_SECONDS, MAX_CACHE_ENTRIES, UsageHistory
 
 
@@ -96,6 +99,51 @@ class UsageHistoryTests(unittest.TestCase):
             names = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"usage_history", "file_cache"} <= names)
+
+    def test_db_call_contains_unexpected_adapter_errors_without_swallowing_cancel(self):
+        async def run():
+            async def fail(*args, **kwargs):
+                raise RuntimeError("unexpected adapter failure")
+
+            with patch.object(usage_history.asyncio, "to_thread", fail):
+                self.assertIsNone(await usage_history.db_call(lambda: None))
+
+            async def cancel(*args, **kwargs):
+                raise asyncio.CancelledError()
+
+            with patch.object(usage_history.asyncio, "to_thread", cancel):
+                with self.assertRaises(asyncio.CancelledError):
+                    await usage_history.db_call(lambda: None)
+
+        asyncio.run(run())
+
+    def test_database_open_failure_is_contained_by_db_call(self):
+        # This path is intentionally within this test's TemporaryDirectory; no
+        # production database path is read or touched.
+        broken = UsageHistory(Path(self.tempdir.name) / "absent-parent" / "history.sqlite3")
+        async def run():
+            self.assertIsNone(await usage_history.db_call(broken.get_cache, "banner-a"))
+        asyncio.run(run())
+
+    def test_cache_rejects_nonfinite_clock_values_and_corrupt_expiry(self):
+        for bad_now in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(now=bad_now), self.assertRaises(ValueError):
+                self.store.save_cache(banner_id="banner-a", title="A", image_count=1,
+                                      missing_images=0, parts=[self.part()], now=bad_now)
+
+        self.store.save_cache(banner_id="banner-a", title="A", image_count=1,
+                              missing_images=0, parts=[self.part()], now=100)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE file_cache SET expires_at='NaN' WHERE banner_id='banner-a'")
+        self.assertIsNone(self.store.get_cache("banner-a", now=101))
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_cache").fetchone()[0], 0)
+
+    def test_history_page_rejects_bool_and_negative_anchor(self):
+        for kwargs in ({"offset": True}, {"limit": False}, {"anchor": -1},
+                       {"anchor": True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.store.list_user(1, **kwargs)
 
 
 if __name__ == "__main__":

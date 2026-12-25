@@ -74,6 +74,7 @@ class DownloadManager:
         self.metrics = RuntimeMetrics()
         self.changed = asyncio.Condition()
         self.active = {}
+        self._shutdown_lock = asyncio.Lock()
 
     def start(self):
         if self.workers or self.closing:
@@ -128,9 +129,7 @@ class DownloadManager:
                 self.metrics.remember(job, time.monotonic())
                 # Cancel is synchronous. These jobs never reach the worker's result hook.
                 if self.history is not None:
-                    write = asyncio.create_task(self.history.finish(job))
-                    self._pending_history.add(write)
-                    write.add_done_callback(self._pending_history.discard)
+                    self._history_task(job)
                 if self.jobs.get(job.key) is job:
                     del self.jobs[job.key]
         if selected:
@@ -156,6 +155,31 @@ class DownloadManager:
         async with self.changed:
             self.changed.notify_all()
 
+    async def _finish_history(self, job):
+        if self.history is None:
+            return
+        try:
+            await self.history.finish(job)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('Usage history write failed for completed job')
+
+    def _history_task(self, job):
+        """Start one durable history finalization and retain it until done."""
+        task = asyncio.create_task(self._finish_history(job))
+        self._pending_history.add(task)
+        task.add_done_callback(self._pending_history.discard)
+        return task
+
+    async def _await_history(self, job):
+        task = self._history_task(job)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the write pending for shutdown instead of abandoning it.
+            return
+
     def _can_start(self, job):
         if job.cancel_event.is_set():
             return True
@@ -177,7 +201,7 @@ class DownloadManager:
                     return
                 async with self.changed:
                     await self.changed.wait_for(lambda: self._can_start(job))
-                    if job.cancel_event.is_set():
+                    if self.closing or job.cancel_event.is_set():
                         if job.state != 'cancelled':  # shutdown, not an already recorded queue cancellation
                             job.state = job.outcome = 'cancelled'
                             self.metrics.remember(job, time.monotonic())
@@ -194,7 +218,7 @@ class DownloadManager:
                     if asyncio.current_task().cancelling():
                         raise
                 except Exception:
-                    logger.exception("Download worker failed")
+                    logger.warning("Download worker failed")
                 finally:
                     job.state = "cancelled" if job.cancel_event.is_set() else "finished"
                     if job.delivery_complete:
@@ -211,30 +235,51 @@ class DownloadManager:
                 try:
                     if job is not None and self.jobs.get(job.key) is job:
                         del self.jobs[job.key]
-                        if self.history is not None:
-                            await self.history.finish(job)
+                        await self._await_history(job)
                 finally:
                     self.queue.task_done()
 
-    async def shutdown(self):
-        if self.closing:
-            return
-        self.closing = True
-        for job in list(self.jobs.values()):
-            if job.delivery_complete:
-                continue
-            job.cancel_event.set()
-            if job.task is not None and not job.task.done() and job.state != "cancelling":
-                job.state = "cancelling"
-                job.task.cancel()
+    async def shutdown(self, timeout=30):
+        # Concurrent shutdown callers must observe the same completed teardown.
+        async with self._shutdown_lock:
+            if self.closing and not self.workers:
+                return
+            self.closing = True
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            for job in list(self.jobs.values()):
+                if job.delivery_complete:
+                    continue
+                job.cancel_event.set()
+                if job.task is not None and not job.task.done() and job.state != "cancelling":
+                    job.state = "cancelling"
+                    job.task.cancel()
+                # Wake workers waiting for size/concurrency admission, including
+                # jobs whose processor task has not been created yet.
+                await self._wake()
+            for _ in self.workers:
+                self.queue.put_nowait(None)
+            workers = list(self.workers)
+            if workers:
                 try:
-                    await self._wake()
-                except RuntimeError:
-                    pass
-        for _ in self.workers:
-            self.queue.put_nowait(None)
-        await asyncio.gather(*self.workers, return_exceptions=True)
-        if self._pending_history:
-            await asyncio.gather(*self._pending_history)
-        self.workers.clear()
-        self.jobs.clear()
+                    await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True),
+                                           max(0.01, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    logger.error('Download workers did not stop before shutdown deadline')
+                    for worker in workers:
+                        if not worker.done():
+                            worker.cancel()
+                    # A processor may suppress cancellation. Never turn the
+                    # documented timeout into an unbounded second gather.
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), 0.05)
+                    except asyncio.TimeoutError:
+                        logger.error('Cancelled download workers remain pending')
+            if self._pending_history:
+                remaining = max(0.01, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(asyncio.gather(*tuple(self._pending_history), return_exceptions=True), remaining)
+                except asyncio.TimeoutError:
+                    logger.error('Usage history writes did not stop before shutdown deadline')
+            self.workers[:] = [worker for worker in self.workers if not worker.done()]
+            if not self.workers:
+                self.jobs.clear()

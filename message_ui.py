@@ -276,6 +276,36 @@ def cancelled(title, banner_id, upload_started=False) -> Card:
     )
 
 
+def file_size(size) -> str:
+    size = max(0, int(size))
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def download_caption(title, banner_id, image_count, missing_images, size,
+                     part_index=1, part_total=1) -> Card:
+    image_count, missing_images = int(image_count), int(missing_images)
+    part_index, part_total = int(part_index), int(part_total)
+    if part_total < 1 or not 1 <= part_index <= part_total:
+        raise ValueError("Invalid upload part number")
+    details = (f"整项任务图片：<code>{image_count}</code> 张\n"
+               f"{'本包' if part_total > 1 else '文件'}：<code>ZIP · {file_size(size)}</code>")
+    if part_total == 1:
+        details = f"<b>{stage_line(100, '任务进度')}</b>\n" + details
+    else:
+        details = f"分包：<code>第 {part_index}/{part_total} 包</code>\n" + details
+        details += "\n\n<blockquote>每个 ZIP 可独立解压；请收齐所有分包获取完整下载内容。</blockquote>"
+    if missing_images:
+        details += (f"\n\n<blockquote>整项任务有 {missing_images} 张图片未能获取。"
+                    "已保留成功下载的图片及任务描述。</blockquote>")
+    return card(
+        "部分下载完成" if missing_images else "下载完成",
+        str(banner(title, banner_id)) + "\n\n" + details,
+        actions=[{"text": "查看 Banner", "url": banner_url(banner_id)}, command("start")],
+    )
 
 
 def history_page(records, *, page, anchor, has_more) -> Card:
@@ -445,7 +475,13 @@ def allowlist_page(label, entries, page, *, kind, total=None, page_size=3) -> Ca
     for entry in entries:
         label_html = text(_identity_label(entry), 220)
         url = entry.get("url")
-        lines.append(f'<a href="{escape(url, quote=True)}">{label_html}</a>' if url else f"<code>{label_html}</code>")
+        # Only emit links that satisfy the same scheme/host policy used for
+        # discovered actions.  Entries normally come from IdentityDirectory,
+        # but keeping this boundary defensive prevents a malformed cache or
+        # future caller from injecting javascript/data links into rich HTML.
+        safe_url = url if isinstance(url, str) and _button_target(url) else None
+        lines.append(f'<a href="{escape(safe_url, quote=True)}">{label_html}</a>'
+                     if safe_url else f"<code>{label_html}</code>")
     body = f"第 {page + 1}/{pages} 页 · 共 {total} 项\n\n" + ("\n".join(lines) if lines else "暂无")
     actions = [{"text": clean_plain(_identity_label(entry)), "url": entry["url"]}
                for entry in entries if entry.get("url") and _button_target(entry["url"])]

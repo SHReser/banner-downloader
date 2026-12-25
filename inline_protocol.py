@@ -409,10 +409,14 @@ class InlineStatus:
                 return await self._rich_edit(content, markup)
         kwargs.setdefault("disable_web_page_preview", True)
         payload = dict(text=str(content), inline_message_id=self._id, parse_mode="HTML", reply_markup=markup, **kwargs)
-        self._last = None
-        await self._edit(payload, refresh=False)
-        self._last = payload
-        return True
+        # Text-only inline edits use the same serialization discipline as Rich
+        # edits. Otherwise overlapping requests can commit a stale refresh
+        # snapshot even though Telegram applied the other edit last.
+        async with self._lock:
+            self._last = None
+            await self._edit(payload, refresh=False)
+            self._last = payload
+            return True
 
     async def _rich_edit(self, content, markup):
         if self._blocked:
@@ -503,7 +507,13 @@ class InlineStatus:
 
     async def refresh(self):
         if self._storage is None:
-            return await self._edit(self._last, refresh=True) if self._last is not None else False
+            async with self._lock:
+                if self._last is None:
+                    return False
+                payload, self._last = self._last, None
+                await self._edit(payload, refresh=True)
+                self._last = payload
+                return True
         async with self._lock:
             if self._last is None or self._blocked:
                 return False

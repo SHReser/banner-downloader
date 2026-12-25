@@ -85,7 +85,7 @@ def _ack(result, *, chat_id, message_id, previous, metadata, thread):
             and isinstance(chat, Mapping) and type(chat.get('id')) is int and chat['id'] == chat_id
             and isinstance(rich, Mapping) and isinstance(rich.get('blocks'), (list, tuple))):
         raise RuntimeError('Rich Message receipt is missing or mismatched')
-    if thread is not None and result.get('message_thread_id', thread) != thread:
+    if thread is not None and result.get('message_thread_id') != thread:
         raise RuntimeError('Wrong message thread in Rich receipt')
     docs = [b.get('document') for b in rich['blocks'] if isinstance(b, Mapping) and b.get('type') == 'document']
     if len(docs) != len(metadata):

@@ -43,6 +43,11 @@ def _check_cancel(job):
         raise asyncio.CancelledError
 
 
+def _mark_unconfirmed(job):
+    if getattr(job, 'upload_started', False) and not getattr(job, 'delivery_complete', False):
+        job.delivery_unconfirmed = True
+
+
 def _parts(paths):
     if isinstance(paths, (str, bytes, Path)):
         raise ValueError('Expected a sequence of ZIP paths')
@@ -122,12 +127,20 @@ async def _ordinary(bot, job, paths, metadata, info, on_upload, *, cached=()):
             mid, previous = await post(k, target)
         except BadRequest as exc:
             if job.sent_parts or target != status_id or not _clear_edit_rejection(exc):
+                _mark_unconfirmed(job)
                 raise
             _check_cancel(job)
             target = None
             async with job.status_lock:
                 job.status_sealed = False  # The server definitively rejected conversion of this status.
-            mid, previous = await post(k, None)
+            try:
+                mid, previous = await post(k, None)
+            except BaseException:
+                _mark_unconfirmed(job)
+                raise
+        except BaseException:
+            _mark_unconfirmed(job)
+            raise
         if target is None and mid in excluded:
             raise RuntimeError('New Rich message collides with an existing message')
         # Commit before ANY await, including callbacks and cleanup. Only a
@@ -177,6 +190,14 @@ async def _discard(bot, channel_id, owned):
             log.warning('Could not delete an acknowledged temporary ZIP')
 
 
+async def _finish_discard(bot, channel_id, owned):
+    try:
+        async with asyncio.timeout(30):
+            await _discard(bot, channel_id, owned)
+    except asyncio.TimeoutError:
+        log.warning('Temporary ZIP cleanup exceeded deadline')
+
+
 async def _inline(bot, job, paths, metadata, info, channel_id, on_upload):
     if type(channel_id) is not int or channel_id >= 0:
         raise ValueError('Inline delivery requires an explicitly configured private channel')
@@ -207,13 +228,16 @@ async def _inline(bot, job, paths, metadata, info, channel_id, on_upload):
         if owned:
             # A cancellation during cleanup must not strand the rest of the receipts
             # or turn an already committed delivery into a second upload attempt.
-            cleanup = asyncio.create_task(_discard(bot, channel_id, owned))
+            cleanup = asyncio.create_task(_finish_discard(bot, channel_id, owned))
             cancelled = False
-            while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
                 try:
                     await asyncio.shield(cleanup)
                 except asyncio.CancelledError:
-                    cancelled = True
+                    await asyncio.shield(asyncio.wait_for(cleanup, 30))
             cleanup.result()
             if cancelled and not job.delivery_complete:
                 raise asyncio.CancelledError
@@ -224,9 +248,13 @@ async def _edit_inline_bundle(bot, job, refs, metadata, info):
     async with job.status_lock:
         _check_cancel(job)
         job.status_sealed = True
-    result = await bot.do_api_request('editMessageText', api_kwargs={
-        'inline_message_id': job.inline_message_id, 'rich_message': rich,
-        'reply_markup': {'inline_keyboard': []}}, **bundle.HTTP_TIMEOUTS)
+    try:
+        result = await bot.do_api_request('editMessageText', api_kwargs={
+            'inline_message_id': job.inline_message_id, 'rich_message': rich,
+            'reply_markup': {'inline_keyboard': []}}, **bundle.HTTP_TIMEOUTS)
+    except BaseException:
+        _mark_unconfirmed(job)
+        raise
     if result is not True:
         raise RuntimeError('Inline Rich edit was not confirmed')
     job.delivery_message_id = job.inline_message_id

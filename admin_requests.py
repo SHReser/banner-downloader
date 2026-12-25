@@ -1,7 +1,9 @@
 """Private admin search and snapshot-based bulk actions for personal requests."""
 from collections import Counter
+import asyncio
 import copy
 from datetime import date, datetime, timedelta, timezone
+import logging
 import secrets
 import time
 
@@ -12,6 +14,7 @@ import message_cards as cards
 ZONE = timezone(timedelta(hours=8))
 LABELS = {'approve_all': '批准', 'reject_all': '拒绝', 'clear_history': '清理历史'}
 STATES = {'pending', 'approving', 'approved', 'declined'}
+log = logging.getLogger(__name__)
 
 
 def day(stamp):
@@ -90,6 +93,9 @@ class ReviewDesk:
                                          is_rich=ref.get('rich', False),
                                          reply_markup=store._keyboard(token) if row['status'] == 'pending' else None)
                     except Exception:
+                        # Telegram transport failures are intentionally isolated from
+                        # the durable note transaction; never log exception text because
+                        # third-party errors may contain credentials or request URLs.
                         pass
             await msg.reply_text('审批备注已保存。')
             return
@@ -139,36 +145,57 @@ class ReviewDesk:
         await q.answer('正在处理…')
         store = self.store
         count = 0
+        # Only records whose state transition committed are eligible for the
+        # notification pass.  In particular, a failed approval must not cause an
+        # unrelated pending record (or the failed record itself) to be retried in
+        # this confirmation transaction.
+        transitioned = []
         async with store._lock:
             for token in preview['tokens']:
-                row = store._state['requests'].get(token)
-                if not row:
-                    continue
-                if preview['name'] == 'clear_history':
-                    if not removable(row):
+                try:
+                    row = store._state['requests'].get(token)
+                    if not row:
                         continue
-                    state = copy.deepcopy(store._state)
-                    del state['requests'][token]
-                    if state['current'].get(str(row['uid'])) == token:
-                        del state['current'][str(row['uid'])]
-                    store._commit(state)
-                elif row['status'] == 'pending' and preview['name'] == 'approve_all':
-                    store._change(token, status='approving', decided=time.time(), actor=actor, user_notified=False)
-                    try:
-                        store._finish_approval(token)
-                    except Exception:
-                        # Keep the durable 'approving' state; startup/periodic recovery
-                        # reconciles the allowlist write and final status without regranting.
+                    if preview['name'] == 'clear_history':
+                        if not removable(row):
+                            continue
+                        state = copy.deepcopy(store._state)
+                        del state['requests'][token]
+                        if state['current'].get(str(row['uid'])) == token:
+                            del state['current'][str(row['uid'])]
+                        store._commit(state)
+                    elif row['status'] == 'pending' and preview['name'] == 'approve_all':
+                        store._change(token, status='approving', decided=time.time(), actor=actor, user_notified=False)
+                        try:
+                            store._finish_approval(token)
+                        except Exception:
+                            # Keep the durable 'approving' state; recovery retries it.
+                            continue
+                    elif row['status'] == 'pending':
+                        store._change(token, status='declined', decided=time.time(), actor=actor, user_notified=False)
+                    else:
                         continue
-                elif row['status'] == 'pending':
-                    store._change(token, status='declined', decided=time.time(), actor=actor, user_notified=False)
-                else:
-                    continue
-                count += 1
-        await q.edit_message_text(f'已{LABELS[preview["name"]]} {count} 项。')
+                    count += 1
+                    if preview['name'] != 'clear_history':
+                        transitioned.append(token)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Keep one malformed/persistently failing record from aborting
+                    # the batch, and do not expose exception payloads in logs.
+                    log.warning('Bulk admin action deferred for one request')
+        try:
+            await q.edit_message_text(f'已{LABELS[preview["name"]]} {count} 项。')
+        except Exception:
+            log.warning('Bulk admin result message could not be edited')
         if preview['name'] != 'clear_history':
             async with store._lock:
                 budget = _Budget()
-                for token in preview['tokens']:
+                for token in transitioned:
                     if token in store._state['requests'] and budget.used < budget.limit:
-                        await store._deliver(context.bot, token, budget)
+                        try:
+                            await store._deliver(context.bot, token, budget)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            log.warning('Bulk admin notification deferred for one request')

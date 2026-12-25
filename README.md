@@ -9,7 +9,7 @@ Telegram Bot downloads Banner mission descriptions and images from Bannergress-c
 - Python 3.12 (Python 3.11 or newer is required by the code)
 - A Telegram bot token
 - Bannergress network access
-- `python-telegram-bot` 22.8 and `requests` (see `requirements.txt`)
+- `python-telegram-bot` 22.8 and `requests` 2.32.3 (see `requirements.txt`)
 
 ## Install
 
@@ -22,7 +22,7 @@ cp config.example.json config.json
 chmod 600 config.json
 ```
 
-Edit `config.json` and replace the example token and Telegram IDs. At least one administrator ID is needed to manage access. The bot reads this file at startup and updates the allowlists atomically when administrators change them.
+Edit `config.json` with Telegram IDs and runtime limits. Do not put the token in JSON: store it in `runtime/telegram_bot_token` (mode `0600`, readable only by the runtime user) or set `TELEGRAM_BOT_TOKEN`. At least one administrator ID is needed to manage access. The bot reads the secret at startup and updates allowlists atomically.
 
 Start in the foreground for an initial check:
 
@@ -30,11 +30,11 @@ Start in the foreground for an initial check:
 .venv/bin/python bot.py
 ```
 
-Run production deployments under a process supervisor such as systemd. Keep `config.json`, the SQLite database, logs, and backups outside public source control.
+Production runs in the single Docker container `banner-bot`: prepare the private `runtime/` data directory and secret, then run `docker compose up -d --build`. Compose uses a non-root user, a read-only image root, a writable `/data` bind mount, and a polling heartbeat health check. Do not run a second systemd instance. Keep `config.json`, the SQLite database, logs, secrets, and backups outside public source control.
 
 ## Configuration
 
-- `bot_token`: token from BotFather.
+- `TELEGRAM_BOT_TOKEN_FILE`: owner-only token file; defaults to `/run/secrets/telegram_bot_token`.
 - `admin_user_ids`: Telegram user IDs that administer the bot.
 - `allowed_user_ids`: users permitted to download in private chats and authorized group contexts.
 - `allowed_group_ids`: group/supergroup chat IDs.
@@ -51,15 +51,15 @@ The bot stores user request history and Telegram document `file_id` references i
 
 In a private chat, send `/history` or open your download history from the start panel. Use the button next to an entry to get the ZIP again or retry the download. The bot sends the file to the current private chat.
 
-Each bot has its own history and cache. History entries do not expire automatically. Delete the database only while the bot is stopped and only if you intend to erase both the history and the cached file references.
+Each bot has its own history and cache. History entries do not expire automatically. Delete the database only while the container is stopped and only if you intend to erase both the history and the cached file references.
 
 ## Checks
 
 Run the release checks with the same Python environment used to install the bot:
 
 ```sh
-python -m unittest discover -s tests -v
-python -m compileall -q .
+TELEGRAM_BOT_TOKEN=fake python3 -m unittest discover -s tests -v
+python3 -B -c "from pathlib import Path; [compile(p.read_text(), str(p), 'exec') for p in Path('.').glob('*.py')]"
 ```
 
 ## Security and release notes

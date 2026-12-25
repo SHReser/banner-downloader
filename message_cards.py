@@ -406,6 +406,19 @@ async def _try_static_widget(bot, chat_id, content, chat_type, reply_markup,
             data["message_thread_id"] = message_thread_id
         try:
             result = await api_call(bot, "sendWidget", data)
+            if isinstance(result, Message):
+                result = result.to_dict()
+            if (not isinstance(result, Mapping) or type(result.get("message_id")) is not int
+                    or result["message_id"] <= 0):
+                logger.warning("BANNER_WIDGET outcome=unconfirmed reason=receipt_mismatch")
+                raise ProgressRenderUnconfirmed("Widget response did not confirm a message ID")
+            response_chat = result.get("chat")
+            if (response_chat is not None
+                    and (not isinstance(response_chat, Mapping)
+                         or type(response_chat.get("id")) is not int
+                         or response_chat["id"] != chat_id)):
+                logger.warning("BANNER_WIDGET outcome=unconfirmed reason=chat_mismatch")
+                raise ProgressRenderUnconfirmed("Widget response chat does not match request")
             return CardMessage(bot, chat_id, result["message_id"], content, is_widget=True,
                                chat_type=chat_type, reply_markup=reply_markup)
         except (BadRequest, EndPointNotFound):
