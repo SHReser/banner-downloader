@@ -87,7 +87,7 @@ def _write_health_marker() -> None:
         with open("/proc/self/stat", "r", encoding="ascii") as source:
             fields = source.read(4096).rsplit(")", 1)[1].split()
             start_ticks = int(fields[19])
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, UnicodeError):
         logger.warning("Health marker process identity unavailable")
         return
     payload = {"pid": os.getpid(), "start_ticks": start_ticks, "poll": time.time(), "version": BOT_VERSION}

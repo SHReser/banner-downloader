@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import time
 import tempfile
 import unittest
@@ -101,11 +102,78 @@ class HealthcheckTests(unittest.TestCase):
         proc_stat = "42 (worker with ) paren) " + " ".join(fields)
         with patch.object(Path, "read_text", return_value=proc_stat):
             self.assertEqual(healthcheck._start_ticks(42), 9876)
-        for malformed in ("42 (worker) Z", "42 (worker) S", "42 (worker) S " + " ".join(["1"] * 18 + ["bad"])):
+        for malformed in ("42 (worker) Z", "42 (worker) S", "malformed stat",
+                          "42 (worker) S " + " ".join(["1"] * 18 + ["bad"])):
             with patch.object(Path, "read_text", return_value=malformed):
                 self.assertIsNone(healthcheck._start_ticks(42))
         with patch.object(Path, "read_text", side_effect=OSError):
             self.assertIsNone(healthcheck._start_ticks(42))
+        with patch.object(Path, "read_text", side_effect=UnicodeError):
+            self.assertIsNone(healthcheck._start_ticks(42))
+
+    def test_default_path_and_read_failures_are_closed(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(healthcheck.os, "open", side_effect=FileNotFoundError) as opener:
+            self.assertEqual(healthcheck.main(), 1)
+            self.assertEqual(opener.call_args.args[0], Path("/data/health.json"))
+        with patch.object(healthcheck.os, "open", return_value=9), \
+             patch.object(healthcheck.os, "fstat", side_effect=OSError), \
+             patch.object(healthcheck.os, "close") as close:
+            self.assertEqual(healthcheck.main(), 1)
+            close.assert_called_once_with(9)
+
+    def test_growth_between_stat_and_read_is_still_bounded(self):
+        info = type("Stat", (), {"st_mode": stat.S_IFREG | 0o600, "st_size": 1})()
+        with patch.object(healthcheck.os, "open", return_value=9), \
+             patch.object(healthcheck.os, "fstat", return_value=info), \
+             patch.object(healthcheck.os, "read", return_value=b"x" * (healthcheck.MAX_MARKER_BYTES + 1)), \
+             patch.object(healthcheck.os, "close"):
+            self.assertEqual(healthcheck.main(), 1)
+
+    def test_directory_and_symlink_markers_fail(self):
+        self.path.unlink(missing_ok=True)
+        self.path.mkdir()
+        self.assertEqual(healthcheck.main(), 1)
+        self.path.rmdir()
+        target = self.path.with_name("target.json")
+        target.write_text("{}")
+        self.addCleanup(lambda: target.unlink(missing_ok=True))
+        self.path.symlink_to(target)
+        self.assertEqual(healthcheck.main(), 1)
+
+    def test_initial_stat_oversize_read_and_close_fail_closed(self):
+        info = type("Stat", (), {"st_mode": stat.S_IFREG | 0o600,
+                                 "st_size": healthcheck.MAX_MARKER_BYTES + 1})()
+        with patch.object(healthcheck.os, "open", return_value=9), \
+             patch.object(healthcheck.os, "fstat", return_value=info), \
+             patch.object(healthcheck.os, "read") as read, \
+             patch.object(healthcheck.os, "close"):
+            self.assertEqual(healthcheck.main(), 1)
+            read.assert_not_called()
+        small = type("Stat", (), {"st_mode": stat.S_IFREG | 0o600, "st_size": 1})()
+        with patch.object(healthcheck.os, "open", return_value=9), \
+             patch.object(healthcheck.os, "fstat", return_value=small), \
+             patch.object(healthcheck.os, "read", side_effect=OSError), \
+             patch.object(healthcheck.os, "close"):
+            self.assertEqual(healthcheck.main(), 1)
+        with patch.object(healthcheck.os, "open", return_value=9), \
+             patch.object(healthcheck.os, "fstat", return_value=small), \
+             patch.object(healthcheck.os, "read", return_value=b"{}"), \
+             patch.object(healthcheck.os, "close", side_effect=OSError):
+            self.assertEqual(healthcheck.main(), 1)
+
+    def test_proc_stat_short_fields_and_zero_ticks_fail_closed(self):
+        with patch.object(Path, "read_text", return_value="42 (worker) S " + " ".join(["1"] * 18)):
+            self.assertIsNone(healthcheck._start_ticks(42))
+        zero_start = "42 (worker) S " + " ".join(["1"] * 18 + ["0"])
+        with patch.object(Path, "read_text", return_value=zero_start):
+            self.assertEqual(healthcheck._start_ticks(42), 0)
+
+    def test_huge_poll_integer_fails_closed(self):
+        self.path.write_text("{\"pid\":%d,\"start_ticks\":%d,\"poll\":1%s}" %
+                            (self.pid, self.ticks, "0" * 308))
+        with patch.object(healthcheck, "_start_ticks", return_value=self.ticks):
+            self.assertEqual(healthcheck.main(), 1)
 
     def test_missing_and_corrupt_files_fail(self):
         self.path.write_text("not json")
