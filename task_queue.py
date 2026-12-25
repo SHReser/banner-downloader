@@ -260,26 +260,31 @@ class DownloadManager:
                 self.queue.put_nowait(None)
             workers = list(self.workers)
             if workers:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True),
-                                           max(0.01, deadline - time.monotonic()))
-                except asyncio.TimeoutError:
+                done, pending = await asyncio.wait(
+                    workers, timeout=max(0.0, deadline - time.monotonic()))
+                if pending:
                     logger.error('Download workers did not stop before shutdown deadline')
-                    for worker in workers:
-                        if not worker.done():
-                            worker.cancel()
-                    # A processor may suppress cancellation. Never turn the
-                    # documented timeout into an unbounded second gather.
-                    try:
-                        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), 0.05)
-                    except asyncio.TimeoutError:
-                        logger.error('Cancelled download workers remain pending')
+                    for worker in pending:
+                        worker.cancel()
+                    logger.error('Cancelled download workers remain pending')
+                for worker in done:
+                    if not worker.cancelled():
+                        try:
+                            worker.exception()
+                        except Exception:
+                            pass
             if self._pending_history:
-                remaining = max(0.01, deadline - time.monotonic())
-                try:
-                    await asyncio.wait_for(asyncio.gather(*tuple(self._pending_history), return_exceptions=True), remaining)
-                except asyncio.TimeoutError:
+                pending_history = tuple(self._pending_history)
+                done, pending = await asyncio.wait(pending_history,
+                                                timeout=max(0.0, deadline - time.monotonic()))
+                if pending:
                     logger.error('Usage history writes did not stop before shutdown deadline')
+                for task in done:
+                    if not task.cancelled():
+                        try:
+                            task.exception()
+                        except Exception:
+                            pass
             self.workers[:] = [worker for worker in self.workers if not worker.done()]
             if not self.workers:
                 self.jobs.clear()

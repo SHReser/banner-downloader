@@ -111,6 +111,12 @@ def _id_list(cfg: dict, key: str) -> list[int]:
     if (not isinstance(value, list)
             or any(type(item) is not int for item in value)):
         raise RuntimeError(f"Invalid {key} configuration")
+    if key in {"allowed_user_ids", "admin_user_ids"}:
+        valid = all(item > 0 for item in value)
+    else:
+        valid = all(item != 0 for item in value)
+    if not valid:
+        raise RuntimeError(f"Invalid {key} configuration")
     return value
 
 def load_config() -> dict:
@@ -163,11 +169,16 @@ def save_config(cfg: dict) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, CONFIG_PATH)
-        directory_fd = os.open(CONFIG_PATH.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            directory_fd = os.open(CONFIG_PATH.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # The replacement is already durable at the file level. Keep the
+            # in-memory allowlist in sync when directory fsync is unavailable.
+            logger.warning("Configuration directory sync failed")
     finally:
         if os.path.exists(name):
             try:
@@ -715,9 +726,17 @@ async def process_download(bot, job: DownloadJob, *, history: UsageHistory | Non
                 pass
             if late_work_dir is not None:
                 work_dir = None
-                download_future.add_done_callback(
-                    lambda _: asyncio.create_task(asyncio.to_thread(
-                        shutil.rmtree, late_work_dir, ignore_errors=True)))
+                def reap_late_work(future, path=late_work_dir):
+                    try:
+                        future.result()
+                    except BaseException:
+                        pass
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(asyncio.to_thread(shutil.rmtree, path, ignore_errors=True))
+                    except RuntimeError:
+                        shutil.rmtree(path, ignore_errors=True)
+                download_future.add_done_callback(reap_late_work)
         if download_future is not None and download_future.done() and not download_future.cancelled():
                 # Consume cancellation/error results without masking the original outcome.
                 try:
@@ -1137,6 +1156,18 @@ async def shutdown_jobs(application) -> None:
         if job.state == "queued":
             job.cancel_event.set()
             job.state = "cancelling"
+    notices = []
+    for job in list(manager.jobs.values()):
+        if job.state == "cancelling" and job.task is None:
+            notices.append(asyncio.create_task(asyncio.wait_for(
+                edit_job_status(job, ui.task_notice(
+                    "任务已取消", "服务正在停止，请重新发送链接。",
+                    display_banner_name(job.banner_id), job.banner_id)), 2)))
+    if notices:
+        done, pending = await asyncio.wait(notices, timeout=2)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*done, *pending, return_exceptions=True)
     await manager.shutdown(timeout=30)
 
 
@@ -1338,6 +1369,13 @@ def _persist_lists(*, allowed_user_ids=None, allowed_channel_ids=None,
         "allowed_group_ids": set(ALLOWED_GROUP_IDS if allowed_group_ids is None else allowed_group_ids),
         "admin_user_ids": set(ADMIN_USER_IDS if admin_user_ids is None else admin_user_ids),
     }
+    for key, values in candidates.items():
+        if key in {"allowed_user_ids", "admin_user_ids"}:
+            valid = all(type(value) is int and value > 0 for value in values)
+        else:
+            valid = all(type(value) is int and value != 0 for value in values)
+        if not valid:
+            raise ValueError("Invalid allowlist ID")
     updated = dict(cfg)
     updated.update({key: sorted(values) for key, values in candidates.items()})
     save_config(updated)
@@ -1422,6 +1460,10 @@ async def _modify(update: Update, context: ContextTypes.DEFAULT_TYPE, target: se
     except ValueError:
         await reply_html(update.effective_message, ui.notice("ID 格式错误", "ID 必须是数字。"))
         return
+    if (label in {"adduser", "deluser", "addadmin", "deladmin"} and val <= 0) or (
+            label in {"addgroup", "delgroup", "addchannel", "delchannel"} and val == 0):
+        await reply_html(update.effective_message, ui.notice("ID 格式错误", "请输入有效的 Telegram ID。"))
+        return
     if label == "deladmin" and val in ADMIN_USER_IDS and len(ADMIN_USER_IDS) <= 1:
         await reply_html(update.effective_message, ui.notice("无法移除", "至少需要保留一名管理员。"))
         return
@@ -1471,6 +1513,9 @@ async def addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         val = int(context.args[0])
     except ValueError:
         await reply_html(update.effective_message, ui.notice("ID 格式错误", "ID 必须是数字。"))
+        return
+    if val <= 0:
+        await reply_html(update.effective_message, ui.notice("ID 格式错误", "管理员 ID 必须是正数。"))
         return
 
     was_user = val in ALLOWED_USER_IDS
